@@ -142,9 +142,17 @@ type DefaultCommandRunner struct {
 	TeamAllowlistChecker           command.TeamAllowlistChecker          `validate:"required"`
 	VarFileAllowlistChecker        *VarFileAllowlistChecker              `validate:"required"`
 	CommitStatusUpdater            CommitStatusUpdater                   `validate:"required"`
+	// AutoplanCoalescer serialises autoplans per pull request. If nil, every
+	// autoplan request runs immediately.
+	AutoplanCoalescer *AutoplanCoalescer
 }
 
 // RunAutoplanCommand runs plan and policy_checks when a pull request is opened or updated.
+//
+// Autoplans are coalesced per pull request. When an autoplan for the same head
+// commit is already running or queued the request is dropped. When an autoplan
+// for a different commit is running, the request is queued (replacing any
+// older queued request) and run once the current autoplan finishes.
 func (c *DefaultCommandRunner) RunAutoplanCommand(baseRepo models.Repo, headRepo models.Repo, pull models.PullRequest, user models.User, deliveryID string) {
 	if opStarted := c.Drainer.StartOp(); !opStarted {
 		if commentErr := c.VCSClient.CreateComment(c.Logger, baseRepo, pull.Num, ShutdownComment, command.Plan.String()); commentErr != nil {
@@ -154,7 +162,102 @@ func (c *DefaultCommandRunner) RunAutoplanCommand(baseRepo models.Repo, headRepo
 	}
 	defer c.Drainer.OpDone()
 
+	req := AutoplanRequest{BaseRepo: baseRepo, HeadRepo: headRepo, Pull: pull, User: user, DeliveryID: deliveryID}
+	if c.AutoplanCoalescer == nil {
+		c.runAutoplan(req)
+		return
+	}
+
 	log := c.buildLogger(baseRepo.FullName, pull.Num, deliveryID)
+	key := AutoplanKey(baseRepo.FullName, pull.Num)
+	decision, runningSHA := c.AutoplanCoalescer.Submit(key, req)
+	switch decision {
+	case AutoplanDuplicate:
+		log.Info("dropping duplicate autoplan for head %q, autoplan for this head is already running or queued", pull.HeadCommit)
+		return
+	case AutoplanQueued:
+		log.Info("queueing autoplan for head %q behind running autoplan for head %q", pull.HeadCommit, runningSHA)
+		return
+	}
+
+	// We own the pull until Next returns nil. If we exit early (a panic), make
+	// sure the pull is released so later autoplans aren't dropped forever.
+	defer c.logPanics(baseRepo, pull.Num, log)
+	drained := false
+	defer func() {
+		if !drained {
+			c.AutoplanCoalescer.Release(key)
+		}
+	}()
+
+	c.runAutoplan(req)
+	lastSHA := pull.HeadCommit
+	for queued := c.AutoplanCoalescer.Next(key); queued != nil; queued = c.AutoplanCoalescer.Next(key) {
+		next, ok := c.refreshQueuedAutoplan(*queued, lastSHA)
+		if !ok {
+			continue
+		}
+		c.runAutoplan(next)
+		lastSHA = next.Pull.HeadCommit
+	}
+	drained = true
+}
+
+// refreshQueuedAutoplan re-reads the pull request from the VCS before running a
+// queued autoplan so that we plan the current head. Webhooks can arrive out of
+// order, so the queued request may be older than the autoplan that just ran.
+// It returns false when the queued autoplan should be skipped.
+func (c *DefaultCommandRunner) refreshQueuedAutoplan(req AutoplanRequest, lastSHA string) (AutoplanRequest, bool) {
+	log := c.buildLogger(req.BaseRepo.FullName, req.Pull.Num, req.DeliveryID)
+
+	var (
+		pull     models.PullRequest
+		headRepo = req.HeadRepo
+		err      error
+	)
+	switch req.BaseRepo.VCSHost.Type {
+	case models.Github:
+		pull, headRepo, err = c.getGithubData(log, req.BaseRepo, req.Pull.Num)
+	case models.Gitlab:
+		pull, err = c.getGitlabData(log, req.BaseRepo, req.Pull.Num)
+	case models.AzureDevops:
+		pull, headRepo, err = c.getAzureDevopsData(log, req.BaseRepo, req.Pull.Num)
+	case models.Gitea:
+		pull, headRepo, err = c.getGiteaData(log, req.BaseRepo, req.Pull.Num)
+	default:
+		// No pull getter for this VCS, so trust the webhook payload.
+		pull = req.Pull
+	}
+	if err != nil {
+		log.Warn("refreshing pull request before queued autoplan for head %q, running with webhook data: %s", req.Pull.HeadCommit, err)
+		pull = req.Pull
+		headRepo = req.HeadRepo
+	}
+
+	if pull.State != models.OpenPullState {
+		log.Info("skipping queued autoplan for head %q, pull request is no longer open", req.Pull.HeadCommit)
+		return req, false
+	}
+	if pull.HeadCommit == lastSHA {
+		log.Info("skipping queued autoplan for head %q, current head %q was already planned", req.Pull.HeadCommit, pull.HeadCommit)
+		return req, false
+	}
+	if pull.HeadCommit != req.Pull.HeadCommit {
+		log.Info("queued autoplan for head %q is running against current head %q", req.Pull.HeadCommit, pull.HeadCommit)
+	}
+	req.Pull = pull
+	req.HeadRepo = headRepo
+	return req, true
+}
+
+// runAutoplan runs a single autoplan, including pre and post workflow hooks.
+func (c *DefaultCommandRunner) runAutoplan(req AutoplanRequest) {
+	baseRepo := req.BaseRepo
+	headRepo := req.HeadRepo
+	pull := req.Pull
+	user := req.User
+
+	log := c.buildLogger(baseRepo.FullName, pull.Num, req.DeliveryID)
 	defer c.logPanics(baseRepo, pull.Num, log)
 	status, err := c.PullStatusFetcher.GetPullStatus(pull)
 
