@@ -174,7 +174,8 @@ func (e *VCSEventsController) handleGithubPost(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	githubReqID := "X-Github-Delivery=" + html.EscapeString(r.Header.Get("X-Github-Delivery"))
+	deliveryID := r.Header.Get("X-Github-Delivery")
+	githubReqID := "X-Github-Delivery=" + html.EscapeString(deliveryID)
 	logger := e.Logger.With("gh-request-id", githubReqID)
 	scope := e.Scope.SubScope("github_event")
 
@@ -190,7 +191,7 @@ func (e *VCSEventsController) handleGithubPost(w http.ResponseWriter, r *http.Re
 		scope = scope.SubScope(fmt.Sprintf("comment_%s", *event.Action))
 		scope = common.SetGitScopeTags(scope, event.GetRepo().GetFullName(), event.GetIssue().GetNumber())
 	case *github.PullRequestEvent:
-		resp = e.HandleGithubPullRequestEvent(logger, event, githubReqID)
+		resp = e.HandleGithubPullRequestEvent(logger, event, githubReqID, deliveryID)
 		scope = scope.SubScope(fmt.Sprintf("pr_%s", *event.Action))
 		scope = common.SetGitScopeTags(scope, event.GetRepo().GetFullName(), event.GetNumber())
 	default:
@@ -379,7 +380,7 @@ func (e *VCSEventsController) handleGiteaPullRequestEvent(logger logging.SimpleL
 		"pull", strconv.Itoa(pull.Num),
 	)
 	logger.Info("Handling Gitea Pull Request '%s' event", pullEventType.String())
-	response := e.handlePullRequestEvent(logger, baseRepo, headRepo, pull, user, pullEventType)
+	response := e.handlePullRequestEvent(logger, baseRepo, headRepo, pull, user, pullEventType, reqID)
 
 	e.respond(w, logging.Debug, http.StatusOK, "%s", response.body)
 }
@@ -494,7 +495,7 @@ func (e *VCSEventsController) handleBitbucketCloudPullRequestEvent(logger loggin
 	)
 
 	logger.Info("Handling Bitbucket Cloud Pull Request '%s' event", pullEventType.String())
-	resp := e.handlePullRequestEvent(e.Logger, baseRepo, headRepo, pull, user, pullEventType)
+	resp := e.handlePullRequestEvent(e.Logger, baseRepo, headRepo, pull, user, pullEventType, reqID)
 
 	//TODO: move this to the outer most function similar to github
 	lvl := logging.Debug
@@ -523,7 +524,7 @@ func (e *VCSEventsController) handleBitbucketServerPullRequestEvent(logger loggi
 	)
 
 	logger.Info("Handling Bitbucket Server Pull Request '%s' event", pullEventType.String())
-	resp := e.handlePullRequestEvent(e.Logger, baseRepo, headRepo, pull, user, pullEventType)
+	resp := e.handlePullRequestEvent(e.Logger, baseRepo, headRepo, pull, user, pullEventType, reqID)
 
 	//TODO: move this to the outer most function similar to github
 	lvl := logging.Debug
@@ -539,8 +540,8 @@ func (e *VCSEventsController) handleBitbucketServerPullRequestEvent(logger loggi
 
 // HandleGithubPullRequestEvent will delete any locks associated with the pull
 // request if the event is a pull request closed event. It's exported to make
-// testing easier.
-func (e *VCSEventsController) HandleGithubPullRequestEvent(logger logging.SimpleLogging, pullEvent *github.PullRequestEvent, githubReqID string) HTTPResponse {
+// testing easier. deliveryID is the raw X-Github-Delivery header value.
+func (e *VCSEventsController) HandleGithubPullRequestEvent(logger logging.SimpleLogging, pullEvent *github.PullRequestEvent, githubReqID string, deliveryID string) HTTPResponse {
 	pull, pullEventType, baseRepo, headRepo, user, err := e.Parser.ParseGithubPullEvent(logger, pullEvent)
 	if err != nil {
 		wrapped := fmt.Errorf("parsing pull data: %s %s: %w", err, githubReqID, err)
@@ -560,11 +561,13 @@ func (e *VCSEventsController) HandleGithubPullRequestEvent(logger logging.Simple
 		"pull", strconv.Itoa(pull.Num),
 	)
 
-	logger.Info("Handling GitHub Pull Request '%s' event", pullEventType.String())
-	return e.handlePullRequestEvent(logger, baseRepo, headRepo, pull, user, pullEventType)
+	logger.Info("handling GitHub pull request %q event action %q head %q delivery %q", pullEventType.String(), pullEvent.GetAction(), pull.HeadCommit, deliveryID)
+	return e.handlePullRequestEvent(logger, baseRepo, headRepo, pull, user, pullEventType, deliveryID)
 }
 
-func (e *VCSEventsController) handlePullRequestEvent(logger logging.SimpleLogging, baseRepo models.Repo, headRepo models.Repo, pull models.PullRequest, user models.User, eventType models.PullRequestEventType) HTTPResponse {
+// handlePullRequestEvent handles a parsed pull request event. deliveryID is the
+// VCS webhook delivery/request ID, used for logging, and may be empty.
+func (e *VCSEventsController) handlePullRequestEvent(logger logging.SimpleLogging, baseRepo models.Repo, headRepo models.Repo, pull models.PullRequest, user models.User, eventType models.PullRequestEventType, deliveryID string) HTTPResponse {
 	if !e.RepoAllowlistChecker.IsAllowlisted(baseRepo.FullName, baseRepo.VCSHost.Hostname) {
 		// If the repo isn't allowlisted and we receive an opened pull request
 		// event we comment back on the pull request that the repo isn't
@@ -594,10 +597,10 @@ func (e *VCSEventsController) handlePullRequestEvent(logger logging.SimpleLoggin
 		// We use a goroutine so that this function returns and the connection is
 		// closed.
 		if !e.TestingMode {
-			go e.CommandRunner.RunAutoplanCommand(baseRepo, headRepo, pull, user)
+			go e.CommandRunner.RunAutoplanCommand(baseRepo, headRepo, pull, user, deliveryID)
 		} else {
 			// When testing we want to wait for everything to complete.
-			e.CommandRunner.RunAutoplanCommand(baseRepo, headRepo, pull, user)
+			e.CommandRunner.RunAutoplanCommand(baseRepo, headRepo, pull, user, deliveryID)
 		}
 		return HTTPResponse{
 			body: "Processing...",
@@ -781,7 +784,7 @@ func (e *VCSEventsController) HandleGitlabMergeRequestEvent(logger logging.Simpl
 		"pull", strconv.Itoa(pull.Num),
 	)
 	logger.Info("Processing Gitlab merge request '%s' event", pullEventType.String())
-	resp := e.handlePullRequestEvent(logger, baseRepo, headRepo, pull, user, pullEventType)
+	resp := e.handlePullRequestEvent(logger, baseRepo, headRepo, pull, user, pullEventType, "")
 
 	//TODO: move this to the outer most function similar to github
 	lvl := logging.Debug
@@ -889,7 +892,7 @@ func (e *VCSEventsController) HandleAzureDevopsPullRequestEvent(w http.ResponseW
 		return
 	}
 	e.Logger.Info("identified event as type %q", pullEventType.String())
-	resp := e.handlePullRequestEvent(e.Logger, baseRepo, headRepo, pull, user, pullEventType)
+	resp := e.handlePullRequestEvent(e.Logger, baseRepo, headRepo, pull, user, pullEventType, "")
 
 	//TODO: move this to the outer most function similar to github
 	lvl := logging.Debug

@@ -37,7 +37,10 @@ type CommandRunner interface {
 	// It handles gathering additional information needed to execute the command
 	// and then calling the appropriate services to finish executing the command.
 	RunCommentCommand(baseRepo models.Repo, maybeHeadRepo *models.Repo, maybePull *models.PullRequest, user models.User, pullNum int, cmd *CommentCommand)
-	RunAutoplanCommand(baseRepo models.Repo, headRepo models.Repo, pull models.PullRequest, user models.User)
+	// RunAutoplanCommand runs autoplan for a pull request opened or updated
+	// event. deliveryID identifies the webhook delivery for logging and may be
+	// empty.
+	RunAutoplanCommand(baseRepo models.Repo, headRepo models.Repo, pull models.PullRequest, user models.User, deliveryID string)
 }
 
 //go:generate go tool pegomock generate github.com/runatlantis/atlantis/server/events --package mocks -o mocks/mock_github_pull_getter.go GithubPullGetter
@@ -142,7 +145,7 @@ type DefaultCommandRunner struct {
 }
 
 // RunAutoplanCommand runs plan and policy_checks when a pull request is opened or updated.
-func (c *DefaultCommandRunner) RunAutoplanCommand(baseRepo models.Repo, headRepo models.Repo, pull models.PullRequest, user models.User) {
+func (c *DefaultCommandRunner) RunAutoplanCommand(baseRepo models.Repo, headRepo models.Repo, pull models.PullRequest, user models.User, deliveryID string) {
 	if opStarted := c.Drainer.StartOp(); !opStarted {
 		if commentErr := c.VCSClient.CreateComment(c.Logger, baseRepo, pull.Num, ShutdownComment, command.Plan.String()); commentErr != nil {
 			c.Logger.Log(logging.Error, "unable to comment that Atlantis is shutting down: %s", commentErr)
@@ -151,7 +154,7 @@ func (c *DefaultCommandRunner) RunAutoplanCommand(baseRepo models.Repo, headRepo
 	}
 	defer c.Drainer.OpDone()
 
-	log := c.buildLogger(baseRepo.FullName, pull.Num)
+	log := c.buildLogger(baseRepo.FullName, pull.Num, deliveryID)
 	defer c.logPanics(baseRepo, pull.Num, log)
 	status, err := c.PullStatusFetcher.GetPullStatus(pull)
 
@@ -208,7 +211,7 @@ func (c *DefaultCommandRunner) RunAutoplanCommand(baseRepo models.Repo, headRepo
 		}
 	}
 
-	ctx.Log.Info("Running autoplan...")
+	ctx.Log.Info("running autoplan for head %q", pull.HeadCommit)
 	cmd := &CommentCommand{
 		Name: command.Autoplan,
 	}
@@ -474,7 +477,7 @@ func (c *DefaultCommandRunner) RunCommentCommand(baseRepo models.Repo, maybeHead
 	}
 	defer c.Drainer.OpDone()
 
-	log := c.buildLogger(baseRepo.FullName, pullNum)
+	log := c.buildLogger(baseRepo.FullName, pullNum, "")
 	defer c.logPanics(baseRepo, pullNum, log)
 
 	scope := c.StatsScope.SubScope("comment")
@@ -628,8 +631,14 @@ func (c *DefaultCommandRunner) getAzureDevopsData(logger logging.SimpleLogging, 
 	return pull, headRepo, nil
 }
 
-func (c *DefaultCommandRunner) buildLogger(repoFullName string, pullNum int) logging.SimpleLogging {
-
+func (c *DefaultCommandRunner) buildLogger(repoFullName string, pullNum int, deliveryID string) logging.SimpleLogging {
+	if deliveryID != "" {
+		return c.Logger.WithHistory(
+			"repo", repoFullName,
+			"pull", strconv.Itoa(pullNum),
+			"delivery", deliveryID,
+		)
+	}
 	return c.Logger.WithHistory(
 		"repo", repoFullName,
 		"pull", strconv.Itoa(pullNum),
