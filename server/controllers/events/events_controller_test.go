@@ -976,7 +976,7 @@ func TestPost_PullOpenedOrUpdated(t *testing.T) {
 			w := httptest.NewRecorder()
 			e.Post(w, req)
 			ResponseContains(t, w, http.StatusOK, "Processing...")
-			cr.VerifyWasCalledOnce().RunAutoplanCommand(models.Repo{}, models.Repo{}, models.PullRequest{State: models.ClosedPullState}, models.User{})
+			cr.VerifyWasCalledOnce().RunAutoplanCommand(models.Repo{}, models.Repo{}, models.PullRequest{State: models.ClosedPullState}, models.User{}, "")
 		})
 	}
 }
@@ -1033,4 +1033,20 @@ func setup(t *testing.T) (events_controllers.VCSEventsController, *mocks.MockGit
 		VCSClient:                       vcsmock,
 	}
 	return e, v, gl, ado, p, cr, c, vcsmock, cp
+}
+
+func TestPost_GithubPullRequestPassesDeliveryID(t *testing.T) {
+	e, v, _, _, p, cr, _, _, _ := setup(t)
+	pullRequest := models.PullRequest{State: models.OpenPullState, HeadCommit: "abc123"}
+	When(p.ParseGithubPullEvent(Any[logging.SimpleLogging](), Any[*github.PullRequestEvent]())).ThenReturn(pullRequest, models.OpenedPullEvent, models.Repo{}, models.Repo{}, models.User{}, nil)
+
+	req, _ := http.NewRequest("POST", "", bytes.NewBuffer(nil))
+	req.Header.Set(githubHeader, "pull_request")
+	req.Header.Set("X-Github-Delivery", "delivery-1")
+	When(v.Validate(req, secret)).ThenReturn([]byte(`{"action": "opened"}`), nil)
+	w := httptest.NewRecorder()
+	e.Post(w, req)
+
+	ResponseContains(t, w, http.StatusOK, "Processing...")
+	cr.VerifyWasCalledOnce().RunAutoplanCommand(models.Repo{}, models.Repo{}, pullRequest, models.User{}, "delivery-1")
 }
