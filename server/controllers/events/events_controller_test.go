@@ -1050,3 +1050,67 @@ func TestPost_GithubPullRequestPassesDeliveryID(t *testing.T) {
 	ResponseContains(t, w, http.StatusOK, "Processing...")
 	cr.VerifyWasCalledOnce().RunAutoplanCommand(models.Repo{}, models.Repo{}, pullRequest, models.User{}, "delivery-1")
 }
+
+func TestPost_GithubDuplicateDeliveryIsIgnored(t *testing.T) {
+	e, v, _, _, p, cr, _, _, _ := setup(t)
+	e.GithubDeliveryDeduper = events_controllers.NewDeliveryDeduper(events_controllers.DefaultDeliveryDedupeTTL)
+	pullRequest := models.PullRequest{State: models.OpenPullState, HeadCommit: "abc123"}
+	When(p.ParseGithubPullEvent(Any[logging.SimpleLogging](), Any[*github.PullRequestEvent]())).ThenReturn(pullRequest, models.OpenedPullEvent, models.Repo{}, models.Repo{}, models.User{}, nil)
+
+	post := func() *httptest.ResponseRecorder {
+		req, _ := http.NewRequest("POST", "", bytes.NewBuffer(nil))
+		req.Header.Set(githubHeader, "pull_request")
+		req.Header.Set("X-Github-Delivery", "delivery-1")
+		When(v.Validate(req, secret)).ThenReturn([]byte(`{"action": "opened"}`), nil)
+		w := httptest.NewRecorder()
+		e.Post(w, req)
+		return w
+	}
+
+	ResponseContains(t, post(), http.StatusOK, "Processing...")
+	ResponseContains(t, post(), http.StatusOK, "Ignoring duplicate delivery")
+
+	cr.VerifyWasCalledOnce().RunAutoplanCommand(models.Repo{}, models.Repo{}, pullRequest, models.User{}, "delivery-1")
+}
+
+func TestPost_GithubFailedDeliveryCanBeRetried(t *testing.T) {
+	e, v, _, _, p, cr, _, _, _ := setup(t)
+	e.GithubDeliveryDeduper = events_controllers.NewDeliveryDeduper(events_controllers.DefaultDeliveryDedupeTTL)
+	pullRequest := models.PullRequest{State: models.OpenPullState, HeadCommit: "abc123"}
+	When(p.ParseGithubPullEvent(Any[logging.SimpleLogging](), Any[*github.PullRequestEvent]())).
+		ThenReturn(models.PullRequest{}, models.OpenedPullEvent, models.Repo{}, models.Repo{}, models.User{}, errors.New("transient")).
+		ThenReturn(pullRequest, models.OpenedPullEvent, models.Repo{}, models.Repo{}, models.User{}, nil)
+
+	post := func() *httptest.ResponseRecorder {
+		req, _ := http.NewRequest("POST", "", bytes.NewBuffer(nil))
+		req.Header.Set(githubHeader, "pull_request")
+		req.Header.Set("X-Github-Delivery", "delivery-1")
+		When(v.Validate(req, secret)).ThenReturn([]byte(`{"action": "opened"}`), nil)
+		w := httptest.NewRecorder()
+		e.Post(w, req)
+		return w
+	}
+
+	ResponseContains(t, post(), http.StatusBadRequest, "transient")
+	ResponseContains(t, post(), http.StatusOK, "Processing...")
+
+	cr.VerifyWasCalledOnce().RunAutoplanCommand(models.Repo{}, models.Repo{}, pullRequest, models.User{}, "delivery-1")
+}
+
+func TestPost_GithubDeliveriesWithoutIDAreNotDeduped(t *testing.T) {
+	e, v, _, _, p, cr, _, _, _ := setup(t)
+	e.GithubDeliveryDeduper = events_controllers.NewDeliveryDeduper(events_controllers.DefaultDeliveryDedupeTTL)
+	pullRequest := models.PullRequest{State: models.OpenPullState, HeadCommit: "abc123"}
+	When(p.ParseGithubPullEvent(Any[logging.SimpleLogging](), Any[*github.PullRequestEvent]())).ThenReturn(pullRequest, models.OpenedPullEvent, models.Repo{}, models.Repo{}, models.User{}, nil)
+
+	for range 2 {
+		req, _ := http.NewRequest("POST", "", bytes.NewBuffer(nil))
+		req.Header.Set(githubHeader, "pull_request")
+		When(v.Validate(req, secret)).ThenReturn([]byte(`{"action": "opened"}`), nil)
+		w := httptest.NewRecorder()
+		e.Post(w, req)
+		ResponseContains(t, w, http.StatusOK, "Processing...")
+	}
+
+	cr.VerifyWasCalled(Times(2)).RunAutoplanCommand(models.Repo{}, models.Repo{}, pullRequest, models.User{}, "")
+}

@@ -95,6 +95,10 @@ type VCSEventsController struct {
 	AzureDevopsWebhookBasicPassword []byte
 	AzureDevopsRequestValidator     AzureDevopsRequestValidator `validate:"required"`
 	GiteaWebhookSecret              []byte
+	// GithubDeliveryDeduper drops GitHub webhook deliveries whose
+	// X-Github-Delivery ID was already handled recently. If nil, no
+	// deduplication is done.
+	GithubDeliveryDeduper *DeliveryDeduper
 }
 
 // Post handles POST webhook requests.
@@ -181,6 +185,14 @@ func (e *VCSEventsController) handleGithubPost(w http.ResponseWriter, r *http.Re
 
 	logger.Debug("request valid")
 
+	if e.GithubDeliveryDeduper != nil && e.GithubDeliveryDeduper.Seen(deliveryID) {
+		logger.Info("ignoring duplicate GitHub delivery %q for event %q", deliveryID, github.WebHookType(r))
+		scope.Counter("duplicate_delivery").Inc(1)
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintln(w, "Ignoring duplicate delivery "+githubReqID)
+		return
+	}
+
 	event, _ := github.ParseWebHook(github.WebHookType(r), payload)
 
 	var resp HTTPResponse
@@ -201,6 +213,10 @@ func (e *VCSEventsController) handleGithubPost(w http.ResponseWriter, r *http.Re
 	}
 
 	if resp.err.code != 0 {
+		// Let GitHub (or an operator) retry a delivery that we failed to handle.
+		if e.GithubDeliveryDeduper != nil {
+			e.GithubDeliveryDeduper.Forget(deliveryID)
+		}
 		if !resp.err.isSilenced {
 			logger.Err("error handling gh post code: %d err: %s", resp.err.code, resp.err.err.Error())
 		}
